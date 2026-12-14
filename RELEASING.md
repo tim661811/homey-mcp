@@ -257,10 +257,16 @@ version that exists in no commit.
 npm older than 11.5.1, which should not happen on Node 24 but is asserted rather
 than assumed. Pin the runner to a Node version that bundles a new enough npm.
 
-**Publish succeeded, provenance check failed.** The version is live and
-unattested. Nothing rolls it back automatically. Check whether the repository or
-the package became private (provenance requires both to be public) and whether the
-trust configuration still exists, then release a patch version once fixed.
+**Publish succeeded, the provenance job failed.** Read its last lines first: they
+say which of two situations it is. npm processes a publish asynchronously and has
+taken five minutes to show a version, so "not visible after twenty minutes" means
+npm is still busy. Wait until `npm view homey-mcp@<version>` answers, then use
+"Re-run failed jobs", which re-runs that job alone. Never re-run the publish job:
+npm refuses a version that already exists. "Live, but no attestation" means the
+version is unattested. Nothing rolls it back automatically. Check whether the
+repository or the package became private (provenance requires both to be public)
+and whether the trust configuration still exists, then release a patch version
+once fixed.
 
 **A release was cut from a bad commit.** The workflow re-runs typecheck, tests and
 build from the tagged tree, both in the verify job and again through
@@ -277,3 +283,7 @@ Release can be created from any commit.
 - The absence of `--ignore-scripts` on `npm publish`. It belongs on `npm ci`,
   where it stops dependency install hooks running next to a live credential.
   On `npm publish` it would skip `prepublishOnly`.
+- `--provenance` on `npm publish`. Trusted publishing attaches an attestation by
+  default, but that default switches itself off without a word when npm cannot
+  confirm the repository and the package are public. With the flag npm signs and
+  attaches one every time, or stops the publish.
