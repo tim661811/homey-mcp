@@ -203,8 +203,16 @@ jobs:
         # No token and no NODE_AUTH_TOKEN. setup-node v7 stopped writing a dummy
         # one, and OIDC publishing does not read it in any case.
         #
-        # --provenance is absent on purpose: under trusted publishing npm attaches
-        # the attestation automatically, and the next step proves it did.
+        # --provenance is stated although trusted publishing attaches the
+        # attestation by default, because that default fails silently. npm 11
+        # (lib/utils/oidc.js) switches provenance on only when the OIDC token says
+        # the repository is public and a lookup says the package is, and it logs
+        # any error on that way at verbose level only. Each of those ends in a
+        # publish without an attestation and nothing in the log. With the flag
+        # npm signs the attestation or refuses to publish, so an unattested
+        # version cannot reach the registry from the client side. Whether the
+        # registry would accept a bundle from a private repository has not been
+        # tried; the provenance job below reads the result back either way.
         #
         # --access public is redundant for an unscoped package, which is public by
         # default, but it is stated anyway because npm refuses to generate
@@ -216,50 +224,66 @@ jobs:
         # is what produces the gitignored dist/ that the files list ships. Never
         # add --ignore-scripts to this line: it would skip prepublishOnly and
         # publish a tarball whose dist/ was never generated.
-        run: npm publish --access public
+        run: npm publish --access public --provenance
 
+  # Reads the attestation back from the registry, so that a release without one
+  # is visible. It runs after the publish, so failing here unpublishes nothing;
+  # it flags that the release needs looking at.
+  #
+  # A job of its own rather than a last step of the publish job, for two reasons.
+  # npm now processes a publish asynchronously: the 0.2.1 publish finished at
+  # 12:53:59 with "Your package is being processed and may take a few minutes",
+  # and npm dated the version 12:59:07. Waiting that out belongs in a job that
+  # holds no id-token permission. And a run that went red here can be retried
+  # with "Re-run failed jobs", which re-runs this job alone. Re-running the
+  # publish job is never the answer: npm refuses a version that already exists.
+  provenance:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    # It only reads the public registry: no checkout, no token, no scope.
+    permissions: {}
+
+    steps:
       - name: Confirm the published version carries provenance
-        # Provenance being automatic means its absence is silent. A repository
-        # flipped private, a package flipped private, or a drifted trust
-        # configuration would each still publish successfully and simply attach
-        # nothing. Read the attestation back so that failure is visible.
+        # The version comes from the tag. The verify job has already failed the
+        # run when the tag and package.json disagree, and this job cannot start
+        # without it. GITHUB_REF_NAME is read as an environment variable, never
+        # through ${{ }} interpolation, for the same reason as in that job.
         #
-        # Retried because the attestations endpoint lags the publish. Measured on
-        # the 0.1.0 release: fifty seconds was not enough and the check failed on
-        # a release whose attestation did land shortly afterwards, which is the
-        # worst kind of red build because it says the wrong thing about a version
-        # that is already public. Three minutes, and the failure now says the
-        # attestation is not visible YET rather than asserting it is absent.
-        #
-        # This runs after the publish, so failing here does not unpublish
-        # anything; it flags that the release needs looking at.
+        # Twenty minutes, against five measured on 0.2.1. The 0.1.0 release
+        # failed at fifty seconds and the 0.2.1 release at three minutes, both
+        # on versions whose attestation landed shortly afterwards. When the time
+        # is up the message says which of the two situations it is, because
+        # "not processed yet" and "processed without an attestation" need
+        # opposite actions.
         run: |
-          version="$(node -p "require('./package.json').version")"
-          url="https://registry.npmjs.org/-/npm/v1/attestations/homey-mcp@${version}"
-          for attempt in $(seq 1 12); do
-            predicates="$(curl -sfL "${url}" | node -e "
-              let raw = '';
-              process.stdin.on('data', (chunk) => { raw += chunk; });
-              process.stdin.on('end', () => {
-                try {
-                  const bundle = JSON.parse(raw);
-                  console.log(bundle.attestations.map((attestation) => attestation.predicateType).join(' '));
-                } catch {
-                  console.log('');
-                }
-              });
-            " || true)"
+          version="${GITHUB_REF_NAME#v}"
+          version_url="https://registry.npmjs.org/homey-mcp/${version}"
+          attestations_url="https://registry.npmjs.org/-/npm/v1/attestations/homey-mcp@${version}"
+          deadline=$((SECONDS + 20 * 60))
+          while :; do
+            predicates="$(curl -sfL "${attestations_url}" | jq -r '[.attestations[].predicateType] | join(" ")' 2>/dev/null || true)"
             case "${predicates}" in
               *slsa.dev/provenance*)
-                echo "provenance attestation present: ${predicates}"
+                echo "provenance attestation present after ${SECONDS} seconds: ${predicates}"
                 exit 0
                 ;;
             esac
-            echo "attempt ${attempt} of 12: attestation not visible yet, waiting"
-            sleep 15
+            if [ "${SECONDS}" -ge "${deadline}" ]; then
+              break
+            fi
+            echo "no attestation visible after ${SECONDS} seconds, waiting"
+            sleep 20
           done
-          echo "homey-mcp@${version} has no visible SLSA provenance attestation after three minutes" >&2
-          echo "the version IS live. Check ${url} by hand before assuming it is missing:" >&2
-          echo "the endpoint has been seen to lag, so this may be slowness rather than absence." >&2
-          echo "If it is genuinely absent, check the npm trusted publisher configuration." >&2
+          if curl -sfL -o /dev/null "${version_url}"; then
+            echo "homey-mcp@${version} is live, but carries no SLSA provenance attestation after ${SECONDS} seconds." >&2
+            echo "Check that the repository and the package are both still public, and that npm trust list homey-mcp still matches this workflow." >&2
+            echo "Nothing rolls the version back: fix the cause and release a patch version." >&2
+          else
+            echo "npm has not made homey-mcp@${version} visible after ${SECONDS} seconds, so its attestation cannot be read yet." >&2
+            echo "The publish job's log says whether npm accepted the upload. Once ${version_url} answers, re-run this job with Re-run failed jobs." >&2
+            echo "Never re-run the publish job: npm refuses a version that already exists." >&2
+          fi
           exit 1
