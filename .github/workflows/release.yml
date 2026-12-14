@@ -232,7 +232,7 @@ jobs:
   #
   # A job of its own rather than a last step of the publish job, for two reasons.
   # npm now processes a publish asynchronously: the 0.2.1 publish finished at
-  # 12:53:59 with "Your package is being processed and may take a few minutes",
+  # 12:53:59 UTC with "Your package is being processed and may take a few minutes",
   # and npm dated the version 12:59:07. Waiting that out belongs in a job that
   # holds no id-token permission. And a run that went red here can be retried
   # with "Re-run failed jobs", which re-runs this job alone. Re-running the
@@ -258,13 +258,21 @@ jobs:
         # is up the message says which of the two situations it is, because
         # "not processed yet" and "processed without an attestation" need
         # opposite actions.
+        #
+        # jq comes with the runner image. Its absence would read as a missing
+        # attestation for twenty minutes and then blame the wrong thing, so it is
+        # checked first.
         run: |
+          if ! command -v jq >/dev/null; then
+            echo "jq is not installed on this runner, so the attestation cannot be read" >&2
+            exit 1
+          fi
           version="${GITHUB_REF_NAME#v}"
           version_url="https://registry.npmjs.org/homey-mcp/${version}"
           attestations_url="https://registry.npmjs.org/-/npm/v1/attestations/homey-mcp@${version}"
           deadline=$((SECONDS + 20 * 60))
           while :; do
-            predicates="$(curl -sfL "${attestations_url}" | jq -r '[.attestations[].predicateType] | join(" ")' 2>/dev/null || true)"
+            predicates="$(curl -sfL "${attestations_url}" | jq -r '[.attestations[]?.predicateType] | join(" ")' || true)"
             case "${predicates}" in
               *slsa.dev/provenance*)
                 echo "provenance attestation present after ${SECONDS} seconds: ${predicates}"
