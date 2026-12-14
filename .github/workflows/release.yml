@@ -257,7 +257,10 @@ jobs:
         # on versions whose attestation landed shortly afterwards. When the time
         # is up the message says which of the two situations it is, because
         # "not processed yet" and "processed without an attestation" need
-        # opposite actions.
+        # opposite actions. Once the version shows up, its attestation gets at
+        # least five more minutes, so a version that appears just before the
+        # deadline is not called unattested on the spot. How far the attestation
+        # can trail the version has not been measured; five minutes is a margin.
         #
         # jq comes with the runner image. Its absence would read as a missing
         # attestation for twenty minutes and then blame the wrong thing, so it is
@@ -271,22 +274,28 @@ jobs:
           version_url="https://registry.npmjs.org/homey-mcp/${version}"
           attestations_url="https://registry.npmjs.org/-/npm/v1/attestations/homey-mcp@${version}"
           deadline=$((SECONDS + 20 * 60))
+          version_seen_at=""
           while :; do
-            predicates="$(curl -sfL "${attestations_url}" | jq -r '[.attestations[]?.predicateType] | join(" ")' || true)"
+            predicates="$(curl -sfL --max-time 30 "${attestations_url}" | jq -r '[.attestations[]?.predicateType] | join(" ")' || true)"
             case "${predicates}" in
               *slsa.dev/provenance*)
                 echo "provenance attestation present after ${SECONDS} seconds: ${predicates}"
                 exit 0
                 ;;
             esac
+            if [ -z "${version_seen_at}" ] && curl -sfL --max-time 30 -o /dev/null "${version_url}"; then
+              version_seen_at="${SECONDS}"
+              echo "homey-mcp@${version} visible after ${SECONDS} seconds, waiting for its attestation"
+              deadline=$(( deadline > SECONDS + 5 * 60 ? deadline : SECONDS + 5 * 60 ))
+            fi
             if [ "${SECONDS}" -ge "${deadline}" ]; then
               break
             fi
             echo "no attestation visible after ${SECONDS} seconds, waiting"
             sleep 20
           done
-          if curl -sfL -o /dev/null "${version_url}"; then
-            echo "homey-mcp@${version} is live, but carries no SLSA provenance attestation after ${SECONDS} seconds." >&2
+          if [ -n "${version_seen_at}" ]; then
+            echo "homey-mcp@${version} has been live for $((SECONDS - version_seen_at)) seconds, but carries no SLSA provenance attestation." >&2
             echo "Check that the repository and the package are both still public, and that npm trust list homey-mcp still matches this workflow." >&2
             echo "Nothing rolls the version back: fix the cause and release a patch version." >&2
           else

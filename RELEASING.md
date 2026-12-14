@@ -262,8 +262,9 @@ say which of two situations it is. npm processes a publish asynchronously and ha
 taken five minutes to show a version, so "not visible after twenty minutes" means
 npm is still busy. Wait until `npm view homey-mcp@<version>` answers, then use
 "Re-run failed jobs", which re-runs that job alone. Never re-run the publish job:
-npm refuses a version that already exists. "Live, but no attestation" means the
-version is unattested. Nothing rolls it back automatically. Check whether the
+npm refuses a version that already exists. "Live, but no attestation" comes at
+least five minutes after the version appeared, and means the version is
+unattested. Nothing rolls it back automatically. Check whether the
 repository or the package became private (provenance requires both to be public)
 and whether the trust configuration still exists, then release a patch version
 once fixed.
