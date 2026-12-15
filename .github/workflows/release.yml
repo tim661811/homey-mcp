@@ -154,8 +154,9 @@ jobs:
           path: ${{ runner.temp }}/package/*.tgz
           if-no-files-found: error
           retention-days: 7
-          # Artifacts belong to the run, not to the attempt, so "Re-run all
-          # jobs" would otherwise fail here on the name the first attempt used.
+          # upload-artifact refuses a name the run already holds. If a re-run of
+          # this job finds the first attempt's tarball still there, it replaces
+          # it instead of failing on the name.
           overwrite: true
 
   publish:
