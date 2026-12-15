@@ -241,7 +241,9 @@ jobs:
             echo "the tarball holds version ${packed_version}, the tag says ${version}" >&2
             exit 1
           fi
-          if ! tar -tzf "${tarball}" | grep -qx 'package/dist/index.js'; then
+          # grep reads the whole listing rather than -q, which would close the
+          # pipe early and make tar report a write error.
+          if ! tar -tzf "${tarball}" | grep -x 'package/dist/index.js' >/dev/null; then
             echo "the tarball has no package/dist/index.js, so it would publish without the build" >&2
             exit 1
           fi
