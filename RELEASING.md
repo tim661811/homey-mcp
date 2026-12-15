@@ -269,21 +269,24 @@ repository or the package became private (provenance requires both to be public)
 and whether the trust configuration still exists, then release a patch version
 once fixed.
 
-**A release was cut from a bad commit.** The workflow re-runs typecheck, tests and
-build from the tagged tree, both in the verify job and again through
-`prepublishOnly`, so a broken tree fails before anything is published. That is the
-actual guard, not branch protection: `enforce_admins` is off on `main`, and a
-Release can be created from any commit.
+**A release was cut from a bad commit.** The verify job re-runs typecheck, tests and
+build from the tagged tree and packs the tarball from that same build, so a broken
+tree fails before anything is published, and what ships is what was tested. That
+is the actual guard, not branch protection: `enforce_admins` is off on `main`, and
+a Release can be created from any commit.
 
 ## Things not to change without reading this file again
 
 - The filename `release.yml`. It is part of the npm trust configuration.
 - The `npm-publish` environment name, on either side. Both must match.
-- `prepublishOnly` in `package.json`. It is what builds the gitignored `dist/`
-  that the `files` list ships, so removing it publishes an empty package.
-- The absence of `--ignore-scripts` on `npm publish`. It belongs on `npm ci`,
-  where it stops dependency install hooks running next to a live credential.
-  On `npm publish` it would skip `prepublishOnly`.
+- The publish job runs no code from the repository or its dependencies: no
+  checkout, no `npm ci`, no build. It publishes the tarball the verify job packed,
+  with `--ignore-scripts`. A checkout or an install added there hands that code
+  the OIDC token again, which is how it was until 0.2.1: `prepublishOnly` ran the
+  whole test suite inside the publish job.
+- `prepublishOnly` in `package.json`. The release workflow no longer runs it,
+  but a publish from a working copy does, and there it is what builds the
+  gitignored `dist/` that the `files` list ships.
 - `--provenance` on `npm publish`. Trusted publishing attaches an attestation by
   default, but that default switches itself off without a word when npm cannot
   confirm the repository and the package are public. With the flag npm signs and

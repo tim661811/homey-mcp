@@ -34,9 +34,16 @@ concurrency:
 
 jobs:
   # Everything that executes repository or dependency code runs here, in a job
-  # that holds no publishing credential at all. Splitting it out this way means a
-  # malicious dependency in the tree cannot reach an OIDC token, because the job
-  # that could mint one never runs npm test.
+  # that holds no publishing credential at all, and that includes building and
+  # packing the tarball that ships. The publish job receives that tarball and
+  # runs nothing from the repository or its dependencies, so a malicious
+  # dependency in the tree cannot reach an OIDC token: the job that could mint
+  # one never runs npm ci, npm test or a build.
+  #
+  # What this does not buy: a dependency that runs here can still alter the
+  # tarball, and that tarball then ships with a valid attestation. What it takes
+  # away is the publishing credential itself, so such code cannot publish
+  # another version or another package.
   #
   # A release is also the one moment where shipping something broken is
   # expensive, so this runs the full check set rather than trusting that main was
@@ -67,7 +74,7 @@ jobs:
           # 24 is the floor the package declares in engines, because homey-api
           # requires it. Deliberately not the lts/* half of ci.yml's matrix: this
           # job's purpose is to check what actually ships, and what ships is
-          # built by the publish job on 24.
+          # built right here, on 24.
           node-version: '24'
 
       - name: Confirm the release tag and package.json agree
@@ -126,11 +133,31 @@ jobs:
       - run: npm test
 
       - name: Build
-        # Not a duplicate of the build inside the publish job. This one proves
-        # the tagged tree compiles before the environment gate is reached; the
-        # publish job builds again because dist/ is gitignored, so the directory
-        # that actually ships has to be produced by the job that ships it.
+        # This build is the one that ships: the next step packs it, and the
+        # publish job publishes exactly that tarball.
         run: npm run build
+
+      - name: Pack the tarball that ships
+        # A tarball rather than dist/ as a directory. An artifact is a zip, and a
+        # zip drops file modes, so dist/index.js would lose the executable bit
+        # that postbuild gives it and that the 0.2.1 tarball carries. npm pack
+        # keeps it inside the tarball. --ignore-scripts skips prepare, which only
+        # points git at .githooks.
+        run: |
+          mkdir -p "${RUNNER_TEMP}/package"
+          npm pack --ignore-scripts --pack-destination "${RUNNER_TEMP}/package"
+
+      - name: Hand the tarball to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-tarball
+          path: ${{ runner.temp }}/package/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+          # upload-artifact refuses a name the run already holds. If a re-run of
+          # this job finds the first attempt's tarball still there, it replaces
+          # it instead of failing on the name.
+          overwrite: true
 
   publish:
     needs: verify
@@ -150,20 +177,16 @@ jobs:
     # again and the whole design above is decoration.
     environment: npm-publish
 
+    # No contents scope and no checkout: this job never reads the repository. The
+    # tarball arrives as an artifact of this same run, which download-artifact
+    # fetches with the run's own token and no permission.
     permissions:
       # Mints the OIDC token npm exchanges for a short-lived publish credential.
       # The same token is what Sigstore signs the provenance attestation with, so
       # this single scope covers both.
       id-token: write
-      # Reading the tagged tree is the only thing this job does to the repository.
-      contents: read
 
     steps:
-      - name: Check out the release tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       - name: Set up Node 24
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -174,9 +197,10 @@ jobs:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
           # setup-node turns npm caching on by itself once package.json declares
-          # a packageManager field. A restored cache is attacker-influenceable
-          # input, and this is the one job holding a publishing credential, so
-          # keep it off explicitly rather than relying on that field's absence.
+          # a packageManager field. There is no package.json in this job, but a
+          # restored cache is attacker-influenceable input and this is the one
+          # job holding a publishing credential, so it stays off explicitly
+          # rather than relying on that.
           package-manager-cache: false
 
       - name: Confirm npm is new enough for trusted publishing
@@ -192,12 +216,39 @@ jobs:
           fi
           echo "npm ${installed}"
 
-      - name: Install dependencies
-        # --ignore-scripts matters more here than in the verify job: it keeps
-        # dependency install hooks from executing alongside a live publishing
-        # credential. It does not affect prepublishOnly, which npm publish runs
-        # separately in the step below.
-        run: npm ci --ignore-scripts
+      - name: Receive the tarball the verify job built and tested
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-tarball
+          path: ${{ runner.temp }}/package
+
+      - name: Confirm the tarball is the tagged version and holds the build
+        # The verify job already compared the tag with package.json, and npm pack
+        # names the file after package.json. Reading the version from inside the
+        # tarball checks what is about to be published rather than its name.
+        # dist/index.js is checked because nothing in this job builds anymore,
+        # where prepublishOnly used to, so a tarball without dist/ would ship as
+        # an empty package without a word.
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          tarball="${RUNNER_TEMP}/package/homey-mcp-${version}.tgz"
+          if [ ! -f "${tarball}" ]; then
+            echo "expected ${tarball}, the artifact holds:" >&2
+            ls -la "${RUNNER_TEMP}/package" >&2
+            exit 1
+          fi
+          packed_version="$(tar -xzOf "${tarball}" package/package.json | node -p "JSON.parse(require('node:fs').readFileSync(0, 'utf8')).version")"
+          if [ "${packed_version}" != "${version}" ]; then
+            echo "the tarball holds version ${packed_version}, the tag says ${version}" >&2
+            exit 1
+          fi
+          # grep reads the whole listing rather than -q, which would close the
+          # pipe early and make tar report a write error.
+          if ! tar -tzf "${tarball}" | grep -x 'package/dist/index.js' >/dev/null; then
+            echo "the tarball has no package/dist/index.js, so it would publish without the build" >&2
+            exit 1
+          fi
+          echo "publishing ${tarball}"
 
       - name: Publish to npm
         # No token and no NODE_AUTH_TOKEN. setup-node v7 stopped writing a dummy
@@ -220,11 +271,15 @@ jobs:
         # skips that visibility lookup rather than letting a failed lookup turn
         # into a refusal to attest.
         #
-        # package.json's prepublishOnly runs typecheck, test and build here, which
-        # is what produces the gitignored dist/ that the files list ships. Never
-        # add --ignore-scripts to this line: it would skip prepublishOnly and
-        # publish a tarball whose dist/ was never generated.
-        run: npm publish --access public --provenance
+        # The argument is the tarball, not a directory, and that is what keeps
+        # repository code out of this job: npm runs prepublishOnly and the other
+        # lifecycle scripts only for a directory publish ("only run scripts for
+        # directory type publishes" in npm 11's lib/commands/publish.js), and
+        # prepublishOnly is typecheck, test and build. --ignore-scripts says the
+        # same thing once more, so that a later change to a directory publish
+        # still runs nothing here. Trusted publishing reads the package name from
+        # the tarball's manifest, so it works the same way for a tarball.
+        run: npm publish "${RUNNER_TEMP}/package/homey-mcp-${GITHUB_REF_NAME#v}.tgz" --access public --provenance --ignore-scripts
 
   # Reads the attestation back from the registry, so that a release without one
   # is visible. It runs after the publish, so failing here unpublishes nothing;
